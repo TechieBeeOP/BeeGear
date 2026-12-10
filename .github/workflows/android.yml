@@ -1,8 +1,6 @@
 name: Build & Release Android APK
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +24,51 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
+      - name: Generate adaptive icon from icon.png
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq imagemagick
+
+          BG_COLOR="#5A6B73"
+          RES=app/src/main/res
+
+          rm -f $RES/mipmap-*/ic_launcher*.webp $RES/mipmap-*/ic_launcher*.png
+          mkdir -p $RES/mipmap-anydpi-v26 $RES/drawable-nodpi $RES/values
+          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do mkdir -p $RES/mipmap-$d; done
+
+          # ট্রান্সপারেন্ট কিনারা কেটে লোগো আলাদা করা
+          convert icon.png -trim +repage /tmp/logo.png
+
+          # অ্যাডাপ্টিভ ফোরগ্রাউন্ড: 432x432, লোগো মাঝের safe zone-এ
+          convert /tmp/logo.png -resize 288x288 -background none \
+            -gravity center -extent 432x432 $RES/drawable-nodpi/ic_launcher_foreground.png
+
+          # Android 7 ও নিচের জন্য পুরোনো ধরনের আইকন
+          for pair in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            d=${pair%%:*}; s=${pair##*:}
+            convert /tmp/logo.png -resize ${s}x${s} $RES/mipmap-$d/ic_launcher.png
+            cp $RES/mipmap-$d/ic_launcher.png $RES/mipmap-$d/ic_launcher_round.png
+          done
+
+          # ব্যাকগ্রাউন্ড কালার
+          cat > $RES/values/ic_launcher_background.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">$BG_COLOR</color>
+          </resources>
+          EOF
+
+          # অ্যাডাপ্টিভ আইকন XML (Android 8 থেকে 17 পর্যন্ত)
+          for n in ic_launcher ic_launcher_round; do
+          cat > $RES/mipmap-anydpi-v26/$n.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background"/>
+              <foreground android:drawable="@drawable/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+          done
 
       - name: Decode Keystore
         run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > app/beegear.jks
