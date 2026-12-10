@@ -417,7 +417,7 @@ private object DownloadQueueManager {
         }
         val lower = video.url.substringBefore("?").lowercase()
         if (downloadOnlyMp4Mkv && !(lower.endsWith(".mp4") || lower.endsWith(".mkv"))) {
-            Toast.makeText(context, "Settings অনুযায়ী শুধু MP4 ও MKV ফাইল ডাউনলোড অনুমোদিত।", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Settings অনুযায়ী শুধু MP4 ও MKV ফাইল ডাউনলোড অনুমোদিত।", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -425,7 +425,7 @@ private object DownloadQueueManager {
         if (existingIndex >= 0) {
             val existing = tasks[existingIndex]
             if (existing.status == DownloadStatus.COMPLETED) {
-                Toast.makeText(context, "এই ফাইলটি ইতিমধ্যে ডাউনলোড সম্পন্ন হয়েছে।", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "এই ফাইলটি ইতিমধ্যে ডাউনলোড সম্পন্ন হয়েছে।", Toast.LENGTH_SHORT).show()
                 return
             }
             if (existing.status == DownloadStatus.PAUSED || existing.status == DownloadStatus.FAILED) {
@@ -446,7 +446,7 @@ private object DownloadQueueManager {
         )
         tasks.add(item)
         persist(context)
-        Toast.makeText(context, "ডাউনলোড লিস্টে যুক্ত হয়েছে: $cleanName", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "ডাউনলোড লিস্টে যুক্ত হয়েছে: $cleanName", Toast.LENGTH_SHORT).show()
         startNextIfIdle(context)
     }
 
@@ -724,8 +724,8 @@ private fun formatBytes(bytes: Long): String {
 private object InternalStorageStore {
     private val folderPosterMap = ConcurrentHashMap<String, String>()
     private var mapLoaded = false
-    private val scanSemaphore = Semaphore(4)
-    private val downloadSemaphore = Semaphore(5)
+    private val scanSemaphore = Semaphore(8)
+    private val downloadSemaphore = Semaphore(12)
 
     private fun md5(input: String): String {
         return try {
@@ -836,7 +836,7 @@ private object InternalStorageStore {
         downloadSemaphore.withPermit {
             if (file.exists() && file.length() > 0L) {
                 val existing = readBitmapFromInternalFile(file)
-                if (existing != null) return@withContext existing
+                if (existing != null) return@withPermit existing
             }
             try {
                 val bytes = URL(url).openConnection().apply {
@@ -988,145 +988,6 @@ private suspend fun findPosterDeep(folderUrl: String): String? = withContext(Dis
     level3.firstOrNull { it.isImage }?.url
 }
 
-private fun latestFreshnessScore(entry: MediaEntry, nestedMaxModified: Long = 0L): Long {
-    val maxDate = maxOf(entry.lastModifiedMs, nestedMaxModified)
-    val yearBoost = yearPriorityBoost(entry.name)
-    val positionalBoost = entry.sourceOrder.toLong() * 1_000L
-    return if (maxDate > 0L) maxDate + yearBoost else yearBoost + positionalBoost
-}
-
-/* ============================================================================
-   RECOMMENDATIONS LOADER (DEEP YEAR / ALPHA / SEASON SUBFOLDER SUPPORT + RETRY)
-   ============================================================================ */
-private suspend fun scanCategoryRecommendations(category: Category): List<Recommendation> = withContext(Dispatchers.IO) {
-    val results = mutableListOf<Recommendation>()
-    val seenUrls = HashSet<String>()
-    val topLevel = scanFolder(category.url, 15000).getOrNull().orEmpty()
-
-    val prioritizedFolders = topLevel.filter { it.isFolder }
-        .sortedWith(
-            compareByDescending<MediaEntry> {
-                val clean = it.name.trim()
-                clean.matches(Regex("^(19\\d{2}|20\\d{2}).*"))
-            }.thenByDescending { latestFreshnessScore(it) }
-        )
-        .take(16)
-
-    for (folder in prioritizedFolders) {
-        if (results.size >= 12) break
-        val inside = scanFolder(folder.url, 14000).getOrNull().orEmpty()
-        val directVideos = inside.any { it.isVideo }
-        val directPoster = inside.firstOrNull { it.isImage }?.url
-        val maxInsideDate = inside.maxOfOrNull { it.lastModifiedMs } ?: 0L
-
-        if (directVideos) {
-            if (seenUrls.add(folder.url)) {
-                results.add(
-                    Recommendation(
-                        title = folder.name,
-                        url = folder.url,
-                        poster = directPoster,
-                        subtitle = category.name,
-                        score = latestFreshnessScore(folder, maxInsideDate)
-                    )
-                )
-            }
-            continue
-        }
-
-        val nestedFolders = inside.filter { it.isFolder }
-            .sortedByDescending { latestFreshnessScore(it) }
-            .take(14)
-
-        for (child in nestedFolders) {
-            if (results.size >= 12) break
-            val childItems = scanFolder(child.url, 13000).getOrNull().orEmpty()
-            val childPoster = childItems.firstOrNull { it.isImage }?.url ?: directPoster
-            val childMaxDate = maxOf(maxInsideDate, childItems.maxOfOrNull { it.lastModifiedMs } ?: 0L)
-
-            if (childItems.any { it.isVideo }) {
-                if (seenUrls.add(child.url)) {
-                    results.add(
-                        Recommendation(
-                            title = child.name,
-                            url = child.url,
-                            poster = childPoster,
-                            subtitle = category.name,
-                            score = latestFreshnessScore(child, childMaxDate)
-                        )
-                    )
-                }
-                continue
-            }
-
-            val deeperFolders = childItems.filter { it.isFolder }
-                .sortedByDescending { latestFreshnessScore(it) }
-                .take(8)
-
-            for (deep in deeperFolders) {
-                if (results.size >= 12) break
-                val deepItems = scanFolder(deep.url, 12000).getOrNull().orEmpty()
-                val deepPoster = deepItems.firstOrNull { it.isImage }?.url ?: childPoster
-                val deepMaxDate = maxOf(childMaxDate, deepItems.maxOfOrNull { it.lastModifiedMs } ?: 0L)
-
-                if (deepItems.any { it.isVideo }) {
-                    val isSeasonNode = deep.name.contains("season", ignoreCase = true) ||
-                        deep.name.matches(Regex("^(s\\d+|part\\s*\\d+).*", RegexOption.IGNORE_CASE))
-                    val targetUrl = if (isSeasonNode) child.url else deep.url
-                    val targetTitle = if (isSeasonNode) child.name else deep.name
-                    if (seenUrls.add(targetUrl)) {
-                        results.add(
-                            Recommendation(
-                                title = targetTitle,
-                                url = targetUrl,
-                                poster = deepPoster,
-                                subtitle = category.name,
-                                score = latestFreshnessScore(deep, deepMaxDate)
-                            )
-                        )
-                    }
-                    if (isSeasonNode) break
-                }
-            }
-        }
-    }
-
-    results
-}
-
-private suspend fun loadRecommendations(): List<Recommendation> = withContext(Dispatchers.IO) {
-    val collected = Collections.synchronizedList(mutableListOf<Recommendation>())
-
-    coroutineScope {
-        val jobs = categories.map { category ->
-            async(Dispatchers.IO) {
-                var items = scanCategoryRecommendations(category)
-                if (items.isEmpty()) {
-                    delay(450)
-                    items = scanCategoryRecommendations(category)
-                }
-                collected.addAll(items)
-            }
-        }
-        jobs.awaitAll()
-    }
-
-    collected.distinctBy { it.url }
-        .sortedByDescending { it.score }
-        .take(90)
-}
-
-private fun normalizeSearchText(input: String): String {
-    return try {
-        URLDecoder.decode(input, "UTF-8")
-    } catch (_: Exception) {
-        input
-    }.lowercase()
-        .replace(Regex("[._\\-()+\\[\\]]+"), " ")
-        .replace(Regex("\\s+"), " ")
-        .trim()
-}
-
 private suspend fun searchAllCategories(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
     val normalizedQuery = normalizeSearchText(query)
     if (normalizedQuery.isBlank()) return@withContext emptyList()
@@ -1165,6 +1026,135 @@ private suspend fun searchAllCategories(query: String): List<SearchHit> = withCo
     }
 
     found.take(80)
+}
+
+/* ============================================================================
+   RECOMMENDATIONS LOADER (FULL-DEPTH SCAN, PARTIAL UPDATES, DISK CACHE)
+   সব ফোল্ডার ও সাবফোল্ডার স্ক্যান হবে, কোনো depth বা সংখ্যার সীমা নেই।
+   একসাথে রিকোয়েস্ট সর্বোচ্চ ১২টা, যাতে সার্ভার না আটকায়।
+   ============================================================================ */
+private val recScanSemaphore = Semaphore(12)
+
+private suspend fun scanFolderLimited(url: String, timeoutMs: Int = 14000): List<MediaEntry> {
+    return recScanSemaphore.withPermit {
+        val first = scanFolder(url, timeoutMs)
+        if (first.isSuccess) first.getOrNull().orEmpty()
+        else scanFolder(url, timeoutMs).getOrNull().orEmpty()
+    }
+}
+
+private fun recommendationScore(name: String, date: Long): Long {
+    val yearBoost = yearPriorityBoost(name)
+    return if (date > 0L) date + yearBoost else yearBoost
+}
+
+private val seasonNameRegex = Regex("^(s\\d+|part\\s*\\d+).*", RegexOption.IGNORE_CASE)
+
+private suspend fun collectRecommendations(
+    category: Category,
+    url: String,
+    name: String,
+    inheritedPoster: String?,
+    parentUrl: String?,
+    parentName: String?
+): List<Recommendation> {
+    val items = scanFolderLimited(url, 14000)
+    if (items.isEmpty()) return emptyList()
+
+    val poster = items.firstOrNull { it.isImage }?.url ?: inheritedPoster
+    val maxDate = items.maxOfOrNull { it.lastModifiedMs } ?: 0L
+
+    if (items.any { it.isVideo }) {
+        val isSeason = name.contains("season", ignoreCase = true) || seasonNameRegex.matches(name)
+        return if (isSeason && parentUrl != null && parentName != null) {
+            listOf(
+                Recommendation(
+                    parentName, parentUrl, poster, category.name,
+                    recommendationScore(parentName, maxDate)
+                )
+            )
+        } else {
+            listOf(
+                Recommendation(
+                    name, url, poster, category.name,
+                    recommendationScore(name, maxDate)
+                )
+            )
+        }
+    }
+
+    return coroutineScope {
+        items.filter { it.isFolder }.map { sub ->
+            async(Dispatchers.IO) {
+                collectRecommendations(category, sub.url, sub.name, poster, url, name)
+            }
+        }.awaitAll().flatten()
+    }
+}
+
+private suspend fun scanCategoryRecommendations(category: Category): List<Recommendation> = coroutineScope {
+    val topLevel = scanFolderLimited(category.url, 15000).filter { it.isFolder }
+    topLevel.map { folder ->
+        async(Dispatchers.IO) {
+            collectRecommendations(category, folder.url, folder.name, null, null, null)
+        }
+    }.awaitAll().flatten()
+}
+
+private fun uniqueSorted(list: List<Recommendation>): List<Recommendation> =
+    list.distinctBy { it.url }.sortedByDescending { it.score }
+
+private suspend fun loadRecommendations(
+    onPartial: suspend (List<Recommendation>) -> Unit
+): List<Recommendation> = withContext(Dispatchers.IO) {
+    val collected = Collections.synchronizedList(mutableListOf<Recommendation>())
+
+    coroutineScope {
+        categories.map { category ->
+            async(Dispatchers.IO) {
+                val items = scanCategoryRecommendations(category)
+                collected.addAll(items)
+                val snapshot = synchronized(collected) { collected.toList() }
+                withContext(Dispatchers.Main) {
+                    onPartial(uniqueSorted(snapshot))
+                }
+            }
+        }.awaitAll()
+    }
+
+    uniqueSorted(synchronized(collected) { collected.toList() })
+}
+
+private var recsScanStarted = false
+
+private fun saveRecommendationCache(context: Context, items: List<Recommendation>) {
+    try {
+        val array = JSONArray()
+        items.forEach { item ->
+            array.put(
+                JSONObject()
+                    .put("title", item.title)
+                    .put("url", item.url)
+                    .put("poster", item.poster ?: "")
+                    .put("subtitle", item.subtitle)
+                    .put("score", item.score)
+            )
+        }
+        context.getSharedPreferences("beegear_settings", Context.MODE_PRIVATE)
+            .edit().putString("recs_cache", array.toString()).apply()
+    } catch (_: Exception) {
+    }
+}
+
+private fun normalizeSearchText(input: String): String {
+    return try {
+        URLDecoder.decode(input, "UTF-8")
+    } catch (_: Exception) {
+        input
+    }.lowercase()
+        .replace(Regex("[._\\-()+\\[\\]]+"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
 }
 
 private fun subtitleMimeType(uriOrName: String): String? {
@@ -1274,8 +1264,18 @@ fun BeeGearApp() {
     var playingTitle by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
     var showDownloads by remember { mutableStateOf(false) }
-    var recommendations by remember { mutableStateOf(emptyList<Recommendation>()) }
-    var recommendationsLoading by remember { mutableStateOf(true) }
+
+    // আগের সেভ করা তালিকা দিয়ে শুরু, যাতে হোম সাথে সাথে দেখায়
+    var recommendations by remember {
+        mutableStateOf(
+            readRecommendationList(
+                appContext.getSharedPreferences("beegear_settings", Context.MODE_PRIVATE)
+                    .getString("recs_cache", "[]")
+            )
+        )
+    }
+    var recommendationsLoading by remember { mutableStateOf(recommendations.isEmpty()) }
+
     var favorites by remember {
         mutableStateOf(
             readRecommendationList(
@@ -1317,6 +1317,20 @@ fun BeeGearApp() {
         }
         appContext.getSharedPreferences("beegear_settings", Context.MODE_PRIVATE)
             .edit().putString("saved_items", array.toString()).apply()
+    }
+
+    // সব ফোল্ডার স্ক্যান, অ্যাপ চালু থাকা অবস্থায় একবারই
+    LaunchedEffect(Unit) {
+        if (recsScanStarted) return@LaunchedEffect
+        recsScanStarted = true
+        recommendationsLoading = recommendations.isEmpty()
+        val fresh = loadRecommendations { partial ->
+            recommendations = partial
+            if (partial.isNotEmpty()) recommendationsLoading = false
+        }
+        recommendations = fresh
+        recommendationsLoading = false
+        saveRecommendationCache(appContext, fresh)
     }
 
     fun goHomeDirectly() {
@@ -1369,19 +1383,11 @@ fun BeeGearApp() {
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    val recommendationScope = rememberCoroutineScope()
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 DownloadQueueManager.onAppResumed(appContext)
-                if (recommendations.isEmpty()) {
-                    recommendationScope.launch {
-                        recommendationsLoading = true
-                        recommendations = loadRecommendations()
-                        recommendationsLoading = false
-                    }
-                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1564,7 +1570,7 @@ private fun SettingsScreen(
                 .padding(16.dp)
         ) {
             Text("Theme Mode", color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            Text("Day (Light) এবং Dark মোডের সাথে স্ট্যাটাস বার স্বয়ংক্রিয়ভাবে মানিয়ে নেবে।", color = textMuted, fontSize = 12.sp)
+            Text("Day (Light) এবং Dark মোডের সাথে স্ট্যাটাস বার স্বয়ংক্রিয়ভাবে মানিয়ে নেবে।", color = textMuted, fontSize = 12.sp)
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
@@ -1681,7 +1687,7 @@ private fun SettingsScreen(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Enable Video Downloads", color = primaryText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text("মুভি ফাইলে ডাউনলোড বাটন সক্রিয় রাখুন", color = textMuted, fontSize = 11.sp)
+                    Text("মুভি ফাইলে ডাউনলোড বাটন সক্রিয় রাখুন", color = textMuted, fontSize = 11.sp)
                 }
                 Switch(
                     checked = downloadsEnabled,
@@ -1769,7 +1775,7 @@ private fun DownloadQueueScreen(onBack: () -> Unit) {
 
         if (tasks.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("এখনও কোনো ডাউনলোড লিস্টে যোগ করা হয়নি।", color = textMuted, fontSize = 13.sp)
+                Text("এখনও কোনো ডাউনলোড লিস্টে যোগ করা হয়নি।", color = textMuted, fontSize = 13.sp)
             }
         } else {
             LazyColumn(
@@ -1807,7 +1813,7 @@ private fun DownloadQueueScreen(onBack: () -> Unit) {
                                         val pct = if (task.totalBytes > 0L) " (${(progress * 100).toInt()}%)" else ""
                                         "Downloading • ${formatBytes(task.downloadedBytes)} / ${if (task.totalBytes > 0L) formatBytes(task.totalBytes) else "..."}$pct"
                                     }
-                                    DownloadStatus.QUEUED -> "Queued • অপেক্ষায় আছে"
+                                    DownloadStatus.QUEUED -> "Queued • অপেক্ষায় আছে"
                                     DownloadStatus.PAUSED -> {
                                         val note = if (task.errorMessage.isNotBlank()) " • ${task.errorMessage}" else ""
                                         "Paused • ${formatBytes(task.downloadedBytes)}$note"
@@ -2396,1341 +2402,4 @@ private fun MediaDetailsScreen(
                                 .clip(CircleShape)
                                 .background(if (folderSearchOpen) accentRed else Color.Black.copy(alpha = 0.55f))
                                 .clickable {
-                                    folderSearchOpen = !folderSearchOpen
-                                    if (!folderSearchOpen) folderTitleQuery = ""
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Search,
-                                contentDescription = "Search Title in Folder",
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Box(
-                            Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.55f))
-                                .clickable { onOpenDownloads() },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Download,
-                                contentDescription = "Downloads",
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-
-                Box(
-                    Modifier
-                        .align(Alignment.Center)
-                        .size(58.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.25f))
-                        .border(1.5.dp, Color.White.copy(alpha = 0.7f), CircleShape)
-                        .clickable(enabled = firstVideo != null) { if (firstVideo != null) onVideo(firstVideo) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("▶", color = Color.White, fontSize = 20.sp)
-                }
-            }
-        }
-
-        item {
-            val totalFolderCount = entries.count { it.isFolder }
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .offset(y = (-24).dp)
-                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                    .appSurfaceBackground()
-                    .padding(horizontal = 22.dp, vertical = 16.dp)
-            ) {
-                Text(
-                    text = title,
-                    color = primaryText,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Black,
-                    textAlign = TextAlign.Center,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    text = if (videos.isNotEmpty()) "${videos.size} Video File(s) • $totalFolderCount Folder(s)" else "$totalFolderCount Folder(s) Available",
-                    color = textMuted,
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-                )
-                Spacer(Modifier.height(16.dp))
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    MetaChip("HD Stream"); Spacer(Modifier.width(8.dp))
-                    MetaChip("16+"); Spacer(Modifier.width(8.dp))
-                    MetaChip("★ 4.5", textColor = starGold)
-                    Spacer(Modifier.weight(1f))
-                    Box(
-                        Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(tagDark)
-                            .clickable { onToggleFavorite() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(if (isFavorite) "♥" else "♡", color = if (isFavorite) accentRed else primaryText, fontSize = 16.sp)
-                    }
-                }
-
-                if (folderSearchOpen) {
-                    Spacer(Modifier.height(14.dp))
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cardDark)
-                            .border(1.dp, accentRed.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Search,
-                            contentDescription = null,
-                            tint = accentRed,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        BasicTextField(
-                            value = folderTitleQuery,
-                            onValueChange = { folderTitleQuery = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = primaryText, fontSize = 14.sp),
-                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-                            decorationBox = { inner ->
-                                Box {
-                                    if (folderTitleQuery.isEmpty()) {
-                                        Text("শুধু এই ফোল্ডারের টাইটেল খুঁজুন...", color = textMuted, fontSize = 13.sp)
-                                    }
-                                    inner()
-                                }
-                            }
-                        )
-                        if (folderTitleQuery.isNotEmpty()) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = "Clear",
-                                tint = textMuted,
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .clickable { folderTitleQuery = "" }
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(18.dp))
-                Text("Story Line", color = primaryText, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Streaming directly from your local ISP media server ($title). Tap any video to play or add to your download queue.",
-                    color = textMuted,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp
-                )
-                Spacer(Modifier.height(14.dp))
-
-                if (loading) {
-                    Box(Modifier.fillMaxWidth().height(140.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = accentRed)
-                    }
-                } else if (error.isNotBlank()) {
-                    Text("Server error: $error", color = Color(0xFFFF7777), fontSize = 13.sp)
-                } else if (filteredFolders.isEmpty() && videos.isEmpty()) {
-                    Text(
-                        if (normalizedQuery.isNotBlank()) "\"$folderTitleQuery\" নামে এই ফোল্ডারে কোনো টাইটেল পাওয়া যায়নি।"
-                        else "এই ফোল্ডারে কোনো কনটেন্ট পাওয়া যায়নি।",
-                        color = textMuted,
-                        fontSize = 13.sp
-                    )
-                }
-            }
-        }
-
-        if (!loading && error.isBlank() && videos.isNotEmpty() && normalizedQuery.isBlank()) {
-            item {
-                Text(
-                    "Playable Files (${videos.size})",
-                    color = primaryText,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 8.dp)
-                )
-            }
-            items(videos, key = { it.url }) { video ->
-                val queuedTask = DownloadQueueManager.tasks.firstOrNull { it.url == video.url }
-
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 22.dp, vertical = 6.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(cardDark)
-                        .padding(14.dp)
-                ) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable { onVideo(video) },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(Modifier.size(34.dp).clip(CircleShape).background(accentRed), contentAlignment = Alignment.Center) {
-                            Text("▶", color = Color.White, fontSize = 12.sp)
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Text(
-                            video.name,
-                            color = primaryText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(accentRed)
-                                .clickable { onVideo(video) }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text("▶ Play Now", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        }
-                        if (downloadsEnabled) {
-                            Box(
-                                Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(tagDark)
-                                    .border(1.dp, accentRed.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        if (queuedTask != null) onOpenDownloads()
-                                        else onDownloadVideo(video)
-                                    }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Download,
-                                        contentDescription = "Download",
-                                        tint = primaryText,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    val dlText = when (queuedTask?.status) {
-                                        DownloadStatus.DOWNLOADING -> "Downloading..."
-                                        DownloadStatus.QUEUED -> "In Queue"
-                                        DownloadStatus.PAUSED -> "Paused"
-                                        DownloadStatus.COMPLETED -> "Downloaded"
-                                        else -> "Download"
-                                    }
-                                    Text(dlText, color = primaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (!loading && error.isBlank() && filteredFolders.isNotEmpty()) {
-            item {
-                Text(
-                    if (normalizedQuery.isNotBlank()) "Matching Titles (${filteredFolders.size})"
-                    else "Folders & Seasons (${filteredFolders.size})",
-                    color = primaryText,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 12.dp)
-                )
-            }
-            items(folderRows, key = { row -> row.joinToString("|") { it.url } }) { pair ->
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 22.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    pair.forEach { folder ->
-                        FolderCard(folder, Modifier.weight(1f)) { onFolder(folder) }
-                    }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MetaChip(label: String, textColor: Color = primaryText) {
-    Box(Modifier.clip(RoundedCornerShape(10.dp)).background(tagDark).padding(horizontal = 12.dp, vertical = 6.dp)) {
-        Text(label, color = textColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-    }
-}
-
-@Composable
-private fun FolderCard(folder: MediaEntry, modifier: Modifier, onClick: () -> Unit) {
-    val context = LocalContext.current
-    var poster by remember(folder.url) { mutableStateOf(InternalStorageStore.getMappedPoster(context, folder.url)) }
-    LaunchedEffect(folder.url) {
-        if (poster == null) {
-            poster = InternalStorageStore.getOrFetchFolderPoster(context, folder.url)
-        }
-    }
-    Column(modifier.clip(RoundedCornerShape(16.dp)).background(cardDark).clickable { onClick() }) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(150.dp)
-                .background(tagDark),
-            contentAlignment = Alignment.Center
-        ) {
-            if (poster != null) NetworkPoster(poster!!, Modifier.fillMaxSize())
-            else Text("BEEGEAR", color = accentRed, fontWeight = FontWeight.Black, fontSize = 12.sp)
-        }
-        Text(
-            folder.name,
-            Modifier.padding(10.dp),
-            color = primaryText,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-/* ============================================================================
-   3. BROWSE & SAVED SCREENS
-   ============================================================================ */
-@Composable
-private fun SearchScreen(onOpenFolder: (SearchHit) -> Unit, onPlayVideo: (SearchHit) -> Unit) {
-    var query by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf(emptyList<SearchHit>()) }
-    var loading by remember { mutableStateOf(false) }
-    var searched by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
-    val scope = rememberCoroutineScope()
-
-    Column(Modifier.fillMaxSize().appSurfaceBackground().padding(horizontal = 18.dp).padding(bottom = 94.dp)) {
-        Text("Search", color = primaryText, fontSize = 26.sp, fontWeight = FontWeight.Black, modifier = Modifier.padding(top = 22.dp, bottom = 14.dp))
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(cardDark)
-                .border(1.dp, primaryText.copy(alpha = .10f), RoundedCornerShape(16.dp))
-                .padding(horizontal = 14.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("⌕", color = textMuted, fontSize = 22.sp)
-            BasicTextField(
-                value = query,
-                onValueChange = { query = it },
-                singleLine = true,
-                textStyle = TextStyle(color = primaryText, fontSize = 15.sp),
-                modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-                decorationBox = { inner ->
-                    Box {
-                        if (query.isEmpty()) Text("Search ISP categories and titles", color = textMuted, fontSize = 13.sp)
-                        inner()
-                    }
-                }
-            )
-            Text(
-                "Search",
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(accentRed)
-                    .clickable(enabled = query.isNotBlank() && !loading) {
-                        scope.launch {
-                            loading = true
-                            searched = true
-                            error = ""
-                            results = searchAllCategories(query)
-                            loading = false
-                        }
-                    }
-                    .padding(horizontal = 13.dp, vertical = 10.dp)
-            )
-        }
-        if (loading) {
-            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = accentRed)
-            }
-        } else if (error.isNotBlank()) {
-            Text(error, color = Color(0xFFFF7777), modifier = Modifier.padding(12.dp))
-        } else if (searched && results.isEmpty()) {
-            Text("No matching title found in the configured ISP folders.", color = textMuted, fontSize = 13.sp, modifier = Modifier.padding(top = 20.dp))
-        } else if (!searched) {
-            Text("Tip: যেকোনো ফোল্ডারের ভেতরে ঢুকে ওপরের সার্চ আইকন থেকে শুধু সেই ফোল্ডারের টাইটেলও খুঁজতে পারবেন।", color = textMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 18.dp))
-        } else {
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 12.dp)) {
-                Text("${results.size} result(s)", color = textMuted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
-                results.forEach { hit ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 5.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cardDark)
-                            .clickable { if (hit.isVideo) onPlayVideo(hit) else onOpenFolder(hit) }
-                            .padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(Modifier.size(58.dp, 76.dp).clip(RoundedCornerShape(8.dp)).background(tagDark)) {
-                            if (hit.poster != null) NetworkPoster(hit.poster, Modifier.fillMaxSize())
-                            else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                Text(if (hit.isVideo) "▶" else "▣", color = accentRed)
-                            }
-                        }
-                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                            Text(hit.title, color = primaryText, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(hit.subtitle, color = textMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
-                            Text(if (hit.isVideo) "Video file" else "Open folder", color = accentRed, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp))
-                        }
-                        Text("›", color = textMuted, fontSize = 24.sp)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BrowseScreen(
-    onCategory: (Category) -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenDownloads: () -> Unit
-) {
-    Column(Modifier.fillMaxSize().appSurfaceBackground().verticalScroll(rememberScrollState()).padding(bottom = 100.dp)) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 18.dp, top = 24.dp, bottom = 16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Browse Categories", color = primaryText, fontSize = 24.sp, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
-            Box(
-                Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(cardDark)
-                    .clickable { onOpenDownloads() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Filled.Download, contentDescription = "Downloads", tint = primaryText, modifier = Modifier.size(19.dp))
-            }
-            Spacer(Modifier.width(8.dp))
-            Box(
-                Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(cardDark)
-                    .clickable { onOpenSettings() },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = primaryText, modifier = Modifier.size(19.dp))
-            }
-        }
-        categories.forEach { category ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 18.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(cardDark)
-                    .clickable { onCategory(category) }
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(Modifier.size(38.dp).clip(CircleShape).background(accentRed.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
-                    Text("▶", color = accentRed, fontSize = 13.sp)
-                }
-                Spacer(Modifier.width(14.dp))
-                Text(category.name, color = primaryText, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                Text("›", color = textMuted, fontSize = 22.sp)
-            }
-        }
-    }
-}
-
-@Composable
-private fun TrendingOrSavedScreen(
-    screenTitle: String,
-    items: List<Recommendation>,
-    emptyMessage: String = "লোড হচ্ছে...",
-    onOpen: (Recommendation) -> Unit
-) {
-    Column(Modifier.fillMaxSize().appSurfaceBackground().verticalScroll(rememberScrollState()).padding(bottom = 100.dp)) {
-        Text(screenTitle, Modifier.padding(start = 20.dp, top = 24.dp, bottom = 16.dp), color = primaryText, fontSize = 24.sp, fontWeight = FontWeight.Black)
-        if (items.isEmpty()) {
-            Text(emptyMessage, Modifier.padding(20.dp), color = textMuted, fontSize = 13.sp)
-        } else {
-            items.chunked(2).forEach { pair ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    pair.forEach { item ->
-                        Column(Modifier.weight(1f).clip(RoundedCornerShape(16.dp)).background(cardDark).clickable { onOpen(item) }) {
-                            Box(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .height(175.dp)
-                                    .background(tagDark),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (item.poster != null) NetworkPoster(item.poster, Modifier.fillMaxSize())
-                                else Text("BEEGEAR", color = accentRed, fontWeight = FontWeight.Black)
-                            }
-                            Text(
-                                item.title,
-                                Modifier.padding(10.dp),
-                                color = primaryText,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    if (pair.size == 1) Spacer(Modifier.weight(1f))
-                }
-                Spacer(Modifier.height(12.dp))
-            }
-        }
-    }
-}
-
-/* ============================================================================
-   4. FLOATING PILL BOTTOM NAVIGATION BAR (DYNAMIC THEME & PALETTE SYNC)
-   ============================================================================ */
-@Composable
-private fun FloatingBottomNav(tab: String, onSelect: (String) -> Unit, modifier: Modifier = Modifier) {
-    val navItems = listOf(
-        "HOME" to "clapperboard",
-        "SEARCH" to "radar",
-        "BROWSE" to "orbit",
-        "TRENDING" to "flame",
-        "FAVORITES" to "layers-3"
-    )
-    val selectedIndex = navItems.indexOfFirst { it.first == tab }.coerceAtLeast(0)
-    val isDark = appDarkMode
-    val barBg = if (isDark) cardDark.copy(alpha = 0.88f) else cardDark.copy(alpha = 0.92f)
-    val borderTint = if (isDark) accentRed.copy(alpha = 0.35f) else primaryText.copy(alpha = 0.14f)
-    val activePillBrush = if (isDark) {
-        Brush.linearGradient(
-            listOf(
-                accentRed.copy(alpha = 0.32f),
-                primaryText.copy(alpha = 0.14f),
-                accentRed.copy(alpha = 0.18f)
-            )
-        )
-    } else {
-        Brush.linearGradient(
-            listOf(
-                bgDark.copy(alpha = 0.96f),
-                accentRed.copy(alpha = 0.16f),
-                bgDark.copy(alpha = 0.82f)
-            )
-        )
-    }
-    val activePillBorder = accentRed.copy(alpha = if (isDark) 0.55f else 0.42f)
-
-    BoxWithConstraints(
-        modifier
-            .fillMaxWidth()
-            .height(76.dp)
-            .clip(RoundedCornerShape(40.dp))
-            .background(barBg)
-            .border(1.dp, borderTint, RoundedCornerShape(40.dp))
-    ) {
-        val itemWidth = maxWidth / navItems.size
-        val pillWidth = itemWidth * 0.90f
-        val indicatorX by animateDpAsState(
-            targetValue = itemWidth * selectedIndex + (itemWidth - pillWidth) / 2,
-            animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
-            label = "liquidGlassPosition"
-        )
-        Box(
-            Modifier
-                .offset(x = indicatorX, y = 5.dp)
-                .width(pillWidth)
-                .height(66.dp)
-                .clip(RoundedCornerShape(36.dp))
-                .background(activePillBrush)
-                .border(1.dp, activePillBorder, RoundedCornerShape(36.dp))
-        )
-        Row(Modifier.fillMaxSize().padding(horizontal = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-            navItems.forEachIndexed { index, item ->
-                val selected = index == selectedIndex
-                Box(Modifier.weight(1f).fillMaxHeight().clickable { onSelect(item.first) }, contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = when (item.second) {
-                            "clapperboard" -> Icons.Filled.Movie
-                            "radar" -> Icons.Filled.TravelExplore
-                            "orbit" -> Icons.Filled.Explore
-                            "flame" -> Icons.Filled.Whatshot
-                            else -> Icons.Filled.CollectionsBookmark
-                        },
-                        contentDescription = item.first,
-                        tint = if (selected) accentRed else textMuted,
-                        modifier = Modifier.size(23.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-
-/* ============================================================================
-   5. NETWORK POSTER (INTERNAL STORAGE CACHE)
-   ============================================================================ */
-@Composable
-private fun NetworkPoster(url: String, modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    var bitmap by remember(url) { mutableStateOf<Bitmap?>(null) }
-
-    LaunchedEffect(url) {
-        bitmap = InternalStorageStore.loadThumbnailFromInternalStorage(context, url)
-    }
-
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap!!.asImageBitmap(),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = modifier
-        )
-    } else {
-        Box(modifier.background(tagDark), contentAlignment = Alignment.Center) {
-            Text(
-                "BEEGEAR",
-                color = accentRed.copy(alpha = 0.75f),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.ExtraBold
-            )
-        }
-    }
-}
-
-/* ============================================================================
-   6. FULLSCREEN EXOPLAYER VIDEO PLAYER SCREEN (STYLE 3 + SMOOTH GESTURES)
-   ============================================================================ */
-@Composable
-private fun VideoPlayerScreen(
-    url: String,
-    title: String,
-    onBack: () -> Unit
-) {
-    val context = LocalContext.current
-    val activity = context as? Activity
-    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
-
-    var showControls by remember { mutableStateOf(true) }
-    var isPlaying by remember { mutableStateOf(true) }
-    var isMuted by remember { mutableStateOf(false) }
-    var isZoomed by remember { mutableStateOf(false) }
-    var isBookmarked by remember { mutableStateOf(false) }
-    var currentPosMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
-
-    var brightnessLevel by remember {
-        val initial = activity?.window?.attributes?.screenBrightness
-            ?.takeIf { it in 0.01f..1.0f } ?: 0.5f
-        mutableFloatStateOf(initial)
-    }
-    var volumeDragAccumulator by remember { mutableFloatStateOf(0f) }
-
-    var showAudioDialog by remember { mutableStateOf(false) }
-    var showSubtitleDialog by remember { mutableStateOf(false) }
-    var showSpeedDialog by remember { mutableStateOf(false) }
-    var showMoreMenu by remember { mutableStateOf(false) }
-    var gestureFeedback by remember { mutableStateOf("") }
-    var externalSubs by remember { mutableStateOf<List<MediaItem.SubtitleConfiguration>>(emptyList()) }
-
-    val exoPlayer = remember(url) {
-        ExoPlayer.Builder(context).build().apply {
-            playWhenReady = true
-        }
-    }
-
-    val subtitlePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { pickedUri: Uri? ->
-        if (pickedUri != null) {
-            val mime = subtitleMimeType(pickedUri.toString()) ?: MimeTypes.APPLICATION_SUBRIP
-            val customSub = MediaItem.SubtitleConfiguration.Builder(pickedUri)
-                .setMimeType(mime)
-                .setLanguage("custom")
-                .setLabel("External Subtitle")
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            val pos = exoPlayer.currentPosition
-            val updatedList = externalSubs + customSub
-            externalSubs = updatedList
-            val item = MediaItem.Builder()
-                .setUri(Uri.parse(url))
-                .setSubtitleConfigurations(updatedList)
-                .build()
-            exoPlayer.setMediaItem(item, pos)
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = true
-        }
-    }
-
-    LaunchedEffect(url) {
-        val autoSubs = findSameFolderSubtitles(url)
-        externalSubs = autoSubs
-        val mediaItem = MediaItem.Builder()
-            .setUri(Uri.parse(url))
-            .setSubtitleConfigurations(autoSubs)
-            .build()
-        exoPlayer.setMediaItem(mediaItem)
-        exoPlayer.prepare()
-    }
-
-    LaunchedEffect(exoPlayer) {
-        while (isActive) {
-            isPlaying = exoPlayer.isPlaying
-            currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            durationMs = exoPlayer.duration.coerceAtLeast(0L)
-            delay(400L)
-        }
-    }
-
-    LaunchedEffect(gestureFeedback) {
-        if (gestureFeedback.isNotEmpty()) {
-            delay(1200L)
-            gestureFeedback = ""
-        }
-    }
-
-    DisposableEffect(Unit) {
-        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        onDispose {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            exoPlayer.release()
-        }
-    }
-
-    fun formatDuration(ms: Long): String {
-        val totalSec = (ms / 1000L).coerceAtLeast(0L)
-        val hours = totalSec / 3600L
-        val mins = (totalSec % 3600L) / 60L
-        val secs = totalSec % 60L
-        return if (hours > 0L) String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
-        else String.format(Locale.US, "%02d:%02d", mins, secs)
-    }
-
-    val qualityBadge = remember(title, url) {
-        val upper = "$title $url".uppercase()
-        when {
-            upper.contains("2160P") || upper.contains("4K") -> "Ultra HD"
-            upper.contains("1080P") -> "1080p Full HD"
-            upper.contains("720P") -> "720p HD"
-            else -> "HD Stream"
-        }
-    }
-
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-        AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    player = exoPlayer
-                    useController = false
-                    keepScreenOn = true
-                }
-            },
-            update = { view ->
-                view.resizeMode = if (isZoomed) {
-                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                } else {
-                    AspectRatioFrameLayout.RESIZE_MODE_FIT
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
-
-        // Smooth Touch & Gesture Layer (Left = Brightness, Right = Volume)
-        Row(Modifier.fillMaxSize()) {
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
-                                gestureFeedback = "« 10s"
-                            },
-                            onTap = { showControls = !showControls }
-                        )
-                    }
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures { change, dragAmount ->
-                            change.consume()
-                            if (activity != null && size.height > 0) {
-                                val delta = -dragAmount / (size.height * 0.85f)
-                                brightnessLevel = (brightnessLevel + delta).coerceIn(0.01f, 1.0f)
-                                val lp = activity.window.attributes
-                                lp.screenBrightness = brightnessLevel
-                                activity.window.attributes = lp
-                                gestureFeedback = "Brightness ${(brightnessLevel * 100).toInt()}%"
-                            }
-                        }
-                    }
-            )
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .pointerInput(Unit) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                val dur = exoPlayer.duration
-                                val target = exoPlayer.currentPosition + 10_000L
-                                exoPlayer.seekTo(if (dur > 0) target.coerceAtMost(dur) else target)
-                                gestureFeedback = "10s »"
-                            },
-                            onTap = { showControls = !showControls }
-                        )
-                    }
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragStart = { volumeDragAccumulator = 0f },
-                            onVerticalDrag = { change, dragAmount ->
-                                change.consume()
-                                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                                if (maxVol > 0 && size.height > 0) {
-                                    volumeDragAccumulator += -dragAmount
-                                    val stepThreshold = (size.height * 0.75f) / maxVol
-                                    val steps = (volumeDragAccumulator / stepThreshold).toInt()
-                                    if (steps != 0) {
-                                        volumeDragAccumulator -= steps * stepThreshold
-                                        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                        val nextVol = (curVol + steps).coerceIn(0, maxVol)
-                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, nextVol, 0)
-                                        isMuted = nextVol == 0
-                                        val pct = (nextVol * 100) / maxVol
-                                        gestureFeedback = "Volume $pct%"
-                                    } else {
-                                        val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                        val pct = (curVol * 100) / maxVol
-                                        gestureFeedback = "Volume $pct%"
-                                    }
-                                }
-                            }
-                        )
-                    }
-            )
-        }
-
-        if (gestureFeedback.isNotEmpty()) {
-            Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color.Black.copy(alpha = 0.72f))
-                    .padding(horizontal = 18.dp, vertical = 10.dp)
-            ) {
-                Text(gestureFeedback, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        // Style 3 Floating Control Overlay
-        if (showControls) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Black.copy(alpha = 0.65f),
-                                Color.Transparent,
-                                Color.Black.copy(alpha = 0.75f)
-                            )
-                        )
-                    )
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp)
-            ) {
-                // 1. TOP BAR
-                Row(
-                    Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .clickable { onBack() },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("←", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            color = Color.White,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = qualityBadge,
-                            color = Color.White.copy(alpha = 0.75f),
-                            fontSize = 12.sp
-                        )
-                    }
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Subtitles,
-                            contentDescription = "Subtitles",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clickable { showSubtitleDialog = true }
-                        )
-                        Icon(
-                            imageVector = Icons.Filled.Audiotrack,
-                            contentDescription = "Audio Track",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clickable { showAudioDialog = true }
-                        )
-                        Icon(
-                            imageVector = Icons.Filled.Settings,
-                            contentDescription = "Playback Speed",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(22.dp)
-                                .clickable { showSpeedDialog = true }
-                        )
-                        Box {
-                            Icon(
-                                imageVector = Icons.Filled.MoreVert,
-                                contentDescription = "More",
-                                tint = Color.White,
-                                modifier = Modifier
-                                    .size(22.dp)
-                                    .clickable { showMoreMenu = true }
-                            )
-                            DropdownMenu(
-                                expanded = showMoreMenu,
-                                onDismissRequest = { showMoreMenu = false }
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("Load External Subtitle") },
-                                    onClick = {
-                                        showMoreMenu = false
-                                        subtitlePicker.launch(arrayOf("*/*"))
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (isZoomed) "Screen: Fit" else "Screen: Zoom") },
-                                    onClick = {
-                                        showMoreMenu = false
-                                        isZoomed = !isZoomed
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // 2. CENTER FLOATING PLAY / PAUSE + 10s REWIND / FORWARD CIRCLES
-                Row(
-                    Modifier.align(Alignment.Center),
-                    horizontalArrangement = Arrangement.spacedBy(38.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                            .clickable {
-                                exoPlayer.seekTo((exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L))
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Replay10,
-                            contentDescription = "Rewind 10s",
-                            tint = Color.White,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-
-                    Box(
-                        Modifier
-                            .size(72.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.55f))
-                            .border(1.5.dp, Color.White.copy(alpha = 0.28f), CircleShape)
-                            .clickable {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                                isPlaying = exoPlayer.isPlaying
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = "Play or Pause",
-                            tint = Color.White,
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
-
-                    Box(
-                        Modifier
-                            .size(48.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), CircleShape)
-                            .clickable {
-                                val dur = exoPlayer.duration
-                                val target = exoPlayer.currentPosition + 10_000L
-                                exoPlayer.seekTo(if (dur > 0) target.coerceAtMost(dur) else target)
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Forward10,
-                            contentDescription = "Forward 10s",
-                            tint = Color.White,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                }
-
-                // 3. BOTTOM SEEKBAR + RIGHT VOLUME/FULLSCREEN PILL + CENTER FLOATING ACTION BAR
-                Column(
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = "${formatDuration(currentPosMs)} / ${formatDuration(durationMs)}",
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Slider(
-                                value = if (durationMs > 0L) (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f,
-                                onValueChange = { fraction ->
-                                    if (durationMs > 0L) {
-                                        val seekPos = (fraction * durationMs).toLong()
-                                        currentPosMs = seekPos
-                                        exoPlayer.seekTo(seekPos)
-                                    }
-                                },
-                                colors = SliderDefaults.colors(
-                                    thumbColor = Color.White,
-                                    activeTrackColor = Color.White,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.30f)
-                                ),
-                                modifier = Modifier.fillMaxWidth().height(28.dp)
-                            )
-                        }
-
-                        Spacer(Modifier.width(14.dp))
-
-                        // Right Glass Pill (Volume Mute + Fullscreen Resize)
-                        Row(
-                            Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(Color.Black.copy(alpha = 0.58f))
-                                .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(50))
-                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = if (isMuted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
-                                contentDescription = "Mute",
-                                tint = Color.White,
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clickable {
-                                        isMuted = !isMuted
-                                        exoPlayer.volume = if (isMuted) 0f else 1f
-                                    }
-                            )
-                            Icon(
-                                imageVector = Icons.Filled.Fullscreen,
-                                contentDescription = "Resize Screen",
-                                tint = Color.White,
-                                modifier = Modifier
-                                    .size(20.dp)
-                                    .clickable {
-                                        isZoomed = !isZoomed
-                                        gestureFeedback = if (isZoomed) "Zoom Fit" else "Original Fit"
-                                    }
-                            )
-                        }
-                    }
-
-                    Spacer(Modifier.height(6.dp))
-
-                    // Center Bottom Floating Glass Bar
-                    Row(
-                        Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.Black.copy(alpha = 0.65f))
-                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
-                            .padding(horizontal = 24.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(26.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Subtitles,
-                            contentDescription = "Tracks & Subtitles",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clickable { showSubtitleDialog = true }
-                        )
-                        Icon(
-                            imageVector = Icons.Filled.Bookmark,
-                            contentDescription = "Bookmark",
-                            tint = if (isBookmarked) starGold else Color.White,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clickable {
-                                    isBookmarked = !isBookmarked
-                                    Toast.makeText(
-                                        context,
-                                        if (isBookmarked) "Bookmarked" else "Removed Bookmark",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                        )
-                        Icon(
-                            imageVector = Icons.Filled.Download,
-                            contentDescription = "Download",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clickable {
-                                    DownloadQueueManager.enqueue(
-                                        context,
-                                        MediaEntry(
-                                            name = title,
-                                            url = url,
-                                            isFolder = false,
-                                            isVideo = true,
-                                            isImage = false
-                                        )
-                                    )
-                                }
-                        )
-                        Icon(
-                            imageVector = Icons.Filled.Share,
-                            contentDescription = "Share URL",
-                            tint = Color.White,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clickable {
-                                    val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "text/plain"
-                                        putExtra(Intent.EXTRA_SUBJECT, title)
-                                        putExtra(Intent.EXTRA_TEXT, "$title\n$url")
-                                    }
-                                    context.startActivity(
-                                        Intent.createChooser(sendIntent, "Share Video Link")
-                                    )
-                                }
-                        )
-                    }
-                }
-            }
-        }
-
-        // Audio Track Dialog (Scrollable)
-        if (showAudioDialog) {
-            val audioGroups = exoPlayer.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
-            AlertDialog(
-                onDismissRequest = { showAudioDialog = false },
-                title = { Text("Audio Track") },
-                text = {
-                    Column(
-                        Modifier
-                            .heightIn(max = 220.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        if (audioGroups.isEmpty()) {
-                            Text("No alternate audio tracks available.")
-                        } else {
-                            audioGroups.forEachIndexed { gIdx, group ->
-                                for (tIdx in 0 until group.length) {
-                                    val format = group.getTrackFormat(tIdx)
-                                    val label = format.label ?: format.language ?: "Audio Track ${gIdx + 1}.${tIdx + 1}"
-                                    val isSelected = group.isTrackSelected(tIdx)
-                                    TextButton(onClick = {
-                                        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                            .buildUpon()
-                                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
-                                            .build()
-                                        showAudioDialog = false
-                                    }) {
-                                        Text(if (isSelected) "✓ $label" else label)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showAudioDialog = false }) { Text("Close") }
-                }
-            )
-        }
-
-        // Subtitle Dialog (Scrollable)
-        if (showSubtitleDialog) {
-            val textGroups = exoPlayer.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
-            AlertDialog(
-                onDismissRequest = { showSubtitleDialog = false },
-                title = { Text("Subtitles") },
-                text = {
-                    Column(
-                        Modifier
-                            .heightIn(max = 220.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        TextButton(onClick = {
-                            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                .buildUpon()
-                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                                .build()
-                            showSubtitleDialog = false
-                        }) {
-                            Text("Off (Disable Subtitles)")
-                        }
-                        textGroups.forEachIndexed { gIdx, group ->
-                            for (tIdx in 0 until group.length) {
-                                val format = group.getTrackFormat(tIdx)
-                                val label = format.label ?: format.language ?: "Subtitle ${gIdx + 1}.${tIdx + 1}"
-                                val isSelected = group.isTrackSelected(tIdx)
-                                TextButton(onClick = {
-                                    exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
-                                        .buildUpon()
-                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
-                                        .build()
-                                    showSubtitleDialog = false
-                                }) {
-                                    Text(if (isSelected) "✓ $label" else label)
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        TextButton(onClick = {
-                            showSubtitleDialog = false
-                            subtitlePicker.launch(arrayOf("*/*"))
-                        }) {
-                            Text("+ Load External Subtitle (.srt / .vtt / .ass)")
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showSubtitleDialog = false }) { Text("Close") }
-                }
-            )
-        }
-
-        // Playback Speed Dialog (Compact 3x2 Grid so all speeds fit cleanly)
-        if (showSpeedDialog) {
-            val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-            AlertDialog(
-                onDismissRequest = { showSpeedDialog = false },
-                title = { Text("Playback Speed") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        speeds.chunked(3).forEach { rowSpeeds ->
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                rowSpeeds.forEach { sp ->
-                                    val active = playbackSpeed == sp
-                                    Box(
-                                        Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(
-                                                if (active) accentRed else accentRed.copy(alpha = 0.12f)
-                                            )
-                                            .clickable {
-                                                playbackSpeed = sp
-                                                exoPlayer.setPlaybackSpeed(sp)
-                                                showSpeedDialog = false
-                                            }
-                                            .padding(vertical = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "${sp}x",
-                                            color = if (active) Color.White else primaryText,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showSpeedDialog = false }) { Text("Close") }
-                }
-            )
-        }
-    }
-}
+   
