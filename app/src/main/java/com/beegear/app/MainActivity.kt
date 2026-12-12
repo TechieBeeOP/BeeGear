@@ -417,7 +417,7 @@ private object DownloadQueueManager {
         }
         val lower = video.url.substringBefore("?").lowercase()
         if (downloadOnlyMp4Mkv && !(lower.endsWith(".mp4") || lower.endsWith(".mkv"))) {
-            Toast.makeText(context, "Settings অনুযায়ী শুধু MP4 ও MKV ফাইল ডাউনলোড অনুমোদিত।", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "Settings অনুযায়ী শুধু MP4 ও MKV ফাইল ডাউনলোড অনুমোদিত।", Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -425,7 +425,7 @@ private object DownloadQueueManager {
         if (existingIndex >= 0) {
             val existing = tasks[existingIndex]
             if (existing.status == DownloadStatus.COMPLETED) {
-                Toast.makeText(context, "এই ফাইলটি ইতিমধ্যে ডাউনলোড সম্পন্ন হয়েছে।", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "এই ফাইলটি ইতিমধ্যে ডাউনলোড সম্পন্ন হয়েছে।", Toast.LENGTH_SHORT).show()
                 return
             }
             if (existing.status == DownloadStatus.PAUSED || existing.status == DownloadStatus.FAILED) {
@@ -446,7 +446,7 @@ private object DownloadQueueManager {
         )
         tasks.add(item)
         persist(context)
-        Toast.makeText(context, "ডাউনলোড লিস্টে যুক্ত হয়েছে: $cleanName", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "ডাউনলোড লিস্টে যুক্ত হয়েছে: $cleanName", Toast.LENGTH_SHORT).show()
         startNextIfIdle(context)
     }
 
@@ -724,8 +724,8 @@ private fun formatBytes(bytes: Long): String {
 private object InternalStorageStore {
     private val folderPosterMap = ConcurrentHashMap<String, String>()
     private var mapLoaded = false
-    private val scanSemaphore = Semaphore(8)
-    private val downloadSemaphore = Semaphore(12)
+    private val scanSemaphore = Semaphore(4)
+    private val downloadSemaphore = Semaphore(5)
 
     private fun md5(input: String): String {
         return try {
@@ -836,7 +836,7 @@ private object InternalStorageStore {
         downloadSemaphore.withPermit {
             if (file.exists() && file.length() > 0L) {
                 val existing = readBitmapFromInternalFile(file)
-                if (existing != null) return@withPermit existing
+                if (existing != null) return@withContext existing
             }
             try {
                 val bytes = URL(url).openConnection().apply {
@@ -988,6 +988,145 @@ private suspend fun findPosterDeep(folderUrl: String): String? = withContext(Dis
     level3.firstOrNull { it.isImage }?.url
 }
 
+private fun latestFreshnessScore(entry: MediaEntry, nestedMaxModified: Long = 0L): Long {
+    val maxDate = maxOf(entry.lastModifiedMs, nestedMaxModified)
+    val yearBoost = yearPriorityBoost(entry.name)
+    val positionalBoost = entry.sourceOrder.toLong() * 1_000L
+    return if (maxDate > 0L) maxDate + yearBoost else yearBoost + positionalBoost
+}
+
+/* ============================================================================
+   RECOMMENDATIONS LOADER (DEEP YEAR / ALPHA / SEASON SUBFOLDER SUPPORT + RETRY)
+   ============================================================================ */
+private suspend fun scanCategoryRecommendations(category: Category): List<Recommendation> = withContext(Dispatchers.IO) {
+    val results = mutableListOf<Recommendation>()
+    val seenUrls = HashSet<String>()
+    val topLevel = scanFolder(category.url, 15000).getOrNull().orEmpty()
+
+    val prioritizedFolders = topLevel.filter { it.isFolder }
+        .sortedWith(
+            compareByDescending<MediaEntry> {
+                val clean = it.name.trim()
+                clean.matches(Regex("^(19\\d{2}|20\\d{2}).*"))
+            }.thenByDescending { latestFreshnessScore(it) }
+        )
+        .take(16)
+
+    for (folder in prioritizedFolders) {
+        if (results.size >= 12) break
+        val inside = scanFolder(folder.url, 14000).getOrNull().orEmpty()
+        val directVideos = inside.any { it.isVideo }
+        val directPoster = inside.firstOrNull { it.isImage }?.url
+        val maxInsideDate = inside.maxOfOrNull { it.lastModifiedMs } ?: 0L
+
+        if (directVideos) {
+            if (seenUrls.add(folder.url)) {
+                results.add(
+                    Recommendation(
+                        title = folder.name,
+                        url = folder.url,
+                        poster = directPoster,
+                        subtitle = category.name,
+                        score = latestFreshnessScore(folder, maxInsideDate)
+                    )
+                )
+            }
+            continue
+        }
+
+        val nestedFolders = inside.filter { it.isFolder }
+            .sortedByDescending { latestFreshnessScore(it) }
+            .take(14)
+
+        for (child in nestedFolders) {
+            if (results.size >= 12) break
+            val childItems = scanFolder(child.url, 13000).getOrNull().orEmpty()
+            val childPoster = childItems.firstOrNull { it.isImage }?.url ?: directPoster
+            val childMaxDate = maxOf(maxInsideDate, childItems.maxOfOrNull { it.lastModifiedMs } ?: 0L)
+
+            if (childItems.any { it.isVideo }) {
+                if (seenUrls.add(child.url)) {
+                    results.add(
+                        Recommendation(
+                            title = child.name,
+                            url = child.url,
+                            poster = childPoster,
+                            subtitle = category.name,
+                            score = latestFreshnessScore(child, childMaxDate)
+                        )
+                    )
+                }
+                continue
+            }
+
+            val deeperFolders = childItems.filter { it.isFolder }
+                .sortedByDescending { latestFreshnessScore(it) }
+                .take(8)
+
+            for (deep in deeperFolders) {
+                if (results.size >= 12) break
+                val deepItems = scanFolder(deep.url, 12000).getOrNull().orEmpty()
+                val deepPoster = deepItems.firstOrNull { it.isImage }?.url ?: childPoster
+                val deepMaxDate = maxOf(childMaxDate, deepItems.maxOfOrNull { it.lastModifiedMs } ?: 0L)
+
+                if (deepItems.any { it.isVideo }) {
+                    val isSeasonNode = deep.name.contains("season", ignoreCase = true) ||
+                        deep.name.matches(Regex("^(s\\d+|part\\s*\\d+).*", RegexOption.IGNORE_CASE))
+                    val targetUrl = if (isSeasonNode) child.url else deep.url
+                    val targetTitle = if (isSeasonNode) child.name else deep.name
+                    if (seenUrls.add(targetUrl)) {
+                        results.add(
+                            Recommendation(
+                                title = targetTitle,
+                                url = targetUrl,
+                                poster = deepPoster,
+                                subtitle = category.name,
+                                score = latestFreshnessScore(deep, deepMaxDate)
+                            )
+                        )
+                    }
+                    if (isSeasonNode) break
+                }
+            }
+        }
+    }
+
+    results
+}
+
+private suspend fun loadRecommendations(): List<Recommendation> = withContext(Dispatchers.IO) {
+    val collected = Collections.synchronizedList(mutableListOf<Recommendation>())
+
+    coroutineScope {
+        val jobs = categories.map { category ->
+            async(Dispatchers.IO) {
+                var items = scanCategoryRecommendations(category)
+                if (items.isEmpty()) {
+                    delay(450)
+                    items = scanCategoryRecommendations(category)
+                }
+                collected.addAll(items)
+            }
+        }
+        jobs.awaitAll()
+    }
+
+    collected.distinctBy { it.url }
+        .sortedByDescending { it.score }
+        .take(90)
+}
+
+private fun normalizeSearchText(input: String): String {
+    return try {
+        URLDecoder.decode(input, "UTF-8")
+    } catch (_: Exception) {
+        input
+    }.lowercase()
+        .replace(Regex("[._\\-()+\\[\\]]+"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+}
+
 private suspend fun searchAllCategories(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
     val normalizedQuery = normalizeSearchText(query)
     if (normalizedQuery.isBlank()) return@withContext emptyList()
@@ -1026,135 +1165,6 @@ private suspend fun searchAllCategories(query: String): List<SearchHit> = withCo
     }
 
     found.take(80)
-}
-
-/* ============================================================================
-   RECOMMENDATIONS LOADER (FULL-DEPTH SCAN, PARTIAL UPDATES, DISK CACHE)
-   সব ফোল্ডার ও সাবফোল্ডার স্ক্যান হবে, কোনো depth বা সংখ্যার সীমা নেই।
-   একসাথে রিকোয়েস্ট সর্বোচ্চ ১২টা, যাতে সার্ভার না আটকায়।
-   ============================================================================ */
-private val recScanSemaphore = Semaphore(12)
-
-private suspend fun scanFolderLimited(url: String, timeoutMs: Int = 14000): List<MediaEntry> {
-    return recScanSemaphore.withPermit {
-        val first = scanFolder(url, timeoutMs)
-        if (first.isSuccess) first.getOrNull().orEmpty()
-        else scanFolder(url, timeoutMs).getOrNull().orEmpty()
-    }
-}
-
-private fun recommendationScore(name: String, date: Long): Long {
-    val yearBoost = yearPriorityBoost(name)
-    return if (date > 0L) date + yearBoost else yearBoost
-}
-
-private val seasonNameRegex = Regex("^(s\\d+|part\\s*\\d+).*", RegexOption.IGNORE_CASE)
-
-private suspend fun collectRecommendations(
-    category: Category,
-    url: String,
-    name: String,
-    inheritedPoster: String?,
-    parentUrl: String?,
-    parentName: String?
-): List<Recommendation> {
-    val items = scanFolderLimited(url, 14000)
-    if (items.isEmpty()) return emptyList()
-
-    val poster = items.firstOrNull { it.isImage }?.url ?: inheritedPoster
-    val maxDate = items.maxOfOrNull { it.lastModifiedMs } ?: 0L
-
-    if (items.any { it.isVideo }) {
-        val isSeason = name.contains("season", ignoreCase = true) || seasonNameRegex.matches(name)
-        return if (isSeason && parentUrl != null && parentName != null) {
-            listOf(
-                Recommendation(
-                    parentName, parentUrl, poster, category.name,
-                    recommendationScore(parentName, maxDate)
-                )
-            )
-        } else {
-            listOf(
-                Recommendation(
-                    name, url, poster, category.name,
-                    recommendationScore(name, maxDate)
-                )
-            )
-        }
-    }
-
-    return coroutineScope {
-        items.filter { it.isFolder }.map { sub ->
-            async(Dispatchers.IO) {
-                collectRecommendations(category, sub.url, sub.name, poster, url, name)
-            }
-        }.awaitAll().flatten()
-    }
-}
-
-private suspend fun scanCategoryRecommendations(category: Category): List<Recommendation> = coroutineScope {
-    val topLevel = scanFolderLimited(category.url, 15000).filter { it.isFolder }
-    topLevel.map { folder ->
-        async(Dispatchers.IO) {
-            collectRecommendations(category, folder.url, folder.name, null, null, null)
-        }
-    }.awaitAll().flatten()
-}
-
-private fun uniqueSorted(list: List<Recommendation>): List<Recommendation> =
-    list.distinctBy { it.url }.sortedByDescending { it.score }
-
-private suspend fun loadRecommendations(
-    onPartial: suspend (List<Recommendation>) -> Unit
-): List<Recommendation> = withContext(Dispatchers.IO) {
-    val collected = Collections.synchronizedList(mutableListOf<Recommendation>())
-
-    coroutineScope {
-        categories.map { category ->
-            async(Dispatchers.IO) {
-                val items = scanCategoryRecommendations(category)
-                collected.addAll(items)
-                val snapshot = synchronized(collected) { collected.toList() }
-                withContext(Dispatchers.Main) {
-                    onPartial(uniqueSorted(snapshot))
-                }
-            }
-        }.awaitAll()
-    }
-
-    uniqueSorted(synchronized(collected) { collected.toList() })
-}
-
-private var recsScanStarted = false
-
-private fun saveRecommendationCache(context: Context, items: List<Recommendation>) {
-    try {
-        val array = JSONArray()
-        items.forEach { item ->
-            array.put(
-                JSONObject()
-                    .put("title", item.title)
-                    .put("url", item.url)
-                    .put("poster", item.poster ?: "")
-                    .put("subtitle", item.subtitle)
-                    .put("score", item.score)
-            )
-        }
-        context.getSharedPreferences("beegear_settings", Context.MODE_PRIVATE)
-            .edit().putString("recs_cache", array.toString()).apply()
-    } catch (_: Exception) {
-    }
-}
-
-private fun normalizeSearchText(input: String): String {
-    return try {
-        URLDecoder.decode(input, "UTF-8")
-    } catch (_: Exception) {
-        input
-    }.lowercase()
-        .replace(Regex("[._\\-()+\\[\\]]+"), " ")
-        .replace(Regex("\\s+"), " ")
-        .trim()
 }
 
 private fun subtitleMimeType(uriOrName: String): String? {
@@ -1264,18 +1274,8 @@ fun BeeGearApp() {
     var playingTitle by remember { mutableStateOf("") }
     var showSettings by remember { mutableStateOf(false) }
     var showDownloads by remember { mutableStateOf(false) }
-
-    // আগের সেভ করা তালিকা দিয়ে শুরু, যাতে হোম সাথে সাথে দেখায়
-    var recommendations by remember {
-        mutableStateOf(
-            readRecommendationList(
-                appContext.getSharedPreferences("beegear_settings", Context.MODE_PRIVATE)
-                    .getString("recs_cache", "[]")
-            )
-        )
-    }
-    var recommendationsLoading by remember { mutableStateOf(recommendations.isEmpty()) }
-
+    var recommendations by remember { mutableStateOf(emptyList<Recommendation>()) }
+    var recommendationsLoading by remember { mutableStateOf(true) }
     var favorites by remember {
         mutableStateOf(
             readRecommendationList(
@@ -1317,20 +1317,6 @@ fun BeeGearApp() {
         }
         appContext.getSharedPreferences("beegear_settings", Context.MODE_PRIVATE)
             .edit().putString("saved_items", array.toString()).apply()
-    }
-
-    // সব ফোল্ডার স্ক্যান, অ্যাপ চালু থাকা অবস্থায় একবারই
-    LaunchedEffect(Unit) {
-        if (recsScanStarted) return@LaunchedEffect
-        recsScanStarted = true
-        recommendationsLoading = recommendations.isEmpty()
-        val fresh = loadRecommendations { partial ->
-            recommendations = partial
-            if (partial.isNotEmpty()) { recommendationsLoading = false }
-        }
-        recommendations = fresh
-        recommendationsLoading = false
-        saveRecommendationCache(appContext, fresh)
     }
 
     fun goHomeDirectly() {
@@ -1383,11 +1369,19 @@ fun BeeGearApp() {
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
+    val recommendationScope = rememberCoroutineScope()
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 DownloadQueueManager.onAppResumed(appContext)
+                if (recommendations.isEmpty()) {
+                    recommendationScope.launch {
+                        recommendationsLoading = true
+                        recommendations = loadRecommendations()
+                        recommendationsLoading = false
+                    }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1570,7 +1564,7 @@ private fun SettingsScreen(
                 .padding(16.dp)
         ) {
             Text("Theme Mode", color = primaryText, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            Text("Day (Light) এবং Dark মোডের সাথে স্ট্যাটাস বার স্বয়ংক্রিয়ভাবে মানিয়ে নেবে।", color = textMuted, fontSize = 12.sp)
+            Text("Day (Light) এবং Dark মোডের সাথে স্ট্যাটাস বার স্বয়ংক্রিয়ভাবে মানিয়ে নেবে।", color = textMuted, fontSize = 12.sp)
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
@@ -1687,7 +1681,7 @@ private fun SettingsScreen(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Enable Video Downloads", color = primaryText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text("মুভি ফাইলে ডাউনলোড বাটন সক্রিয় রাখুন", color = textMuted, fontSize = 11.sp)
+                    Text("মুভি ফাইলে ডাউনলোড বাটন সক্রিয় রাখুন", color = textMuted, fontSize = 11.sp)
                 }
                 Switch(
                     checked = downloadsEnabled,
@@ -1775,7 +1769,7 @@ private fun DownloadQueueScreen(onBack: () -> Unit) {
 
         if (tasks.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("এখনও কোনো ডাউনলোড লিস্টে যোগ করা হয়নি।", color = textMuted, fontSize = 13.sp)
+                Text("এখনও কোনো ডাউনলোড লিস্টে যোগ করা হয়নি।", color = textMuted, fontSize = 13.sp)
             }
         } else {
             LazyColumn(
@@ -1813,7 +1807,7 @@ private fun DownloadQueueScreen(onBack: () -> Unit) {
                                         val pct = if (task.totalBytes > 0L) " (${(progress * 100).toInt()}%)" else ""
                                         "Downloading • ${formatBytes(task.downloadedBytes)} / ${if (task.totalBytes > 0L) formatBytes(task.totalBytes) else "..."}$pct"
                                     }
-                                    DownloadStatus.QUEUED -> "Queued • অপেক্ষায় আছে"
+                                    DownloadStatus.QUEUED -> "Queued • অপেক্ষায় আছে"
                                     DownloadStatus.PAUSED -> {
                                         val note = if (task.errorMessage.isNotBlank()) " • ${task.errorMessage}" else ""
                                         "Paused • ${formatBytes(task.downloadedBytes)}$note"
@@ -2338,41 +2332,117 @@ private fun MediaDetailsScreen(
     val normalizedQuery = remember(folderTitleQuery) { normalizeSearchText(folderTitleQuery) }
     val filteredFolders = remember(entries, normalizedQuery) {
         val baseFolders = entries.filter { it.isFolder }
-        if (normalizedQuery.isBlank()) {
-            baseFolders
-        } else {
-            baseFolders.filter { normalizeSearchText(it.name).contains(normalizedQuery) }
-        }
+        if (normalizedQuery.isBlank()) baseFolders
+        else baseFolders.filter { normalizeSearchText(it.name).contains(normalizedQuery) }
     }
     val videos = remember(entries) { entries.filter { it.isVideo } }
     val firstVideo = videos.firstOrNull()
     val folderRows = remember(filteredFolders) { filteredFolders.chunked(2) }
-    val totalFolderCount = entries.count { it.isFolder }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().appSurfaceBackground(),
         contentPadding = PaddingValues(bottom = 36.dp)
     ) {
         item {
-            MediaHeader(
-                title = title,
-                initialPoster = initialPoster,
-                firstVideo = firstVideo,
-                folderSearchOpen = folderSearchOpen,
-                onToggleSearch = {
-                    folderSearchOpen = !folderSearchOpen
-                    if (!folderSearchOpen) {
-                        folderTitleQuery = ""
+            Box(Modifier.fillMaxWidth().height(310.dp)) {
+                if (initialPoster != null) NetworkPoster(initialPoster, Modifier.fillMaxSize())
+                else Box(Modifier.fillMaxSize().background(cardDark))
+
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(Brush.verticalGradient(colors = listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent, bgDark)))
+                )
+
+                Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .clickable { onBack() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("‹", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     }
-                },
-                onBack = onBack,
-                onGoHome = onGoHome,
-                onOpenDownloads = onOpenDownloads,
-                onPlayFirst = { video -> onVideo(video) }
-            )
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xD912110F))
+                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                            .clickable { onGoHome() }
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Bee",
+                            color = Color(0xFFF6F3EE),
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 15.sp
+                        )
+                        Text(
+                            "Gear",
+                            color = Color(0xFFD99B48),
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 15.sp
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(if (folderSearchOpen) accentRed else Color.Black.copy(alpha = 0.55f))
+                                .clickable {
+                                    folderSearchOpen = !folderSearchOpen
+                                    if (!folderSearchOpen) folderTitleQuery = ""
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = "Search Title in Folder",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f))
+                                .clickable { onOpenDownloads() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = "Downloads",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .size(58.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.25f))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.7f), CircleShape)
+                        .clickable(enabled = firstVideo != null) { if (firstVideo != null) onVideo(firstVideo) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("▶", color = Color.White, fontSize = 20.sp)
+                }
+            }
         }
 
         item {
+            val totalFolderCount = entries.count { it.isFolder }
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -2392,11 +2462,7 @@ private fun MediaDetailsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    text = if (videos.isNotEmpty()) {
-                        "${videos.size} Video File(s) • $totalFolderCount Folder(s)"
-                    } else {
-                        "$totalFolderCount Folder(s) Available"
-                    },
+                    text = if (videos.isNotEmpty()) "${videos.size} Video File(s) • $totalFolderCount Folder(s)" else "$totalFolderCount Folder(s) Available",
                     color = textMuted,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
@@ -2404,10 +2470,8 @@ private fun MediaDetailsScreen(
                 )
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    MetaChip("HD Stream")
-                    Spacer(Modifier.width(8.dp))
-                    MetaChip("16+")
-                    Spacer(Modifier.width(8.dp))
+                    MetaChip("HD Stream"); Spacer(Modifier.width(8.dp))
+                    MetaChip("16+"); Spacer(Modifier.width(8.dp))
                     MetaChip("★ 4.5", textColor = starGold)
                     Spacer(Modifier.weight(1f))
                     Box(
@@ -2418,11 +2482,7 @@ private fun MediaDetailsScreen(
                             .clickable { onToggleFavorite() },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = if (isFavorite) "♥" else "♡",
-                            color = if (isFavorite) accentRed else primaryText,
-                            fontSize = 16.sp
-                        )
+                        Text(if (isFavorite) "♥" else "♡", color = if (isFavorite) accentRed else primaryText, fontSize = 16.sp)
                     }
                 }
 
@@ -2452,11 +2512,7 @@ private fun MediaDetailsScreen(
                             decorationBox = { inner ->
                                 Box {
                                     if (folderTitleQuery.isEmpty()) {
-                                        Text(
-                                            "শুধু এই ফোল্ডারের টাইটেল খুঁজুন...",
-                                            color = textMuted,
-                                            fontSize = 13.sp
-                                        )
+                                        Text("শুধু এই ফোল্ডারের টাইটেল খুঁজুন...", color = textMuted, fontSize = 13.sp)
                                     }
                                     inner()
                                 }
@@ -2493,12 +2549,12 @@ private fun MediaDetailsScreen(
                 } else if (error.isNotBlank()) {
                     Text("Server error: $error", color = Color(0xFFFF7777), fontSize = 13.sp)
                 } else if (filteredFolders.isEmpty() && videos.isEmpty()) {
-                    val emptyMessage = if (normalizedQuery.isNotBlank()) {
-                        "\"$folderTitleQuery\" নামে এই ফোল্ডারে কোনো টাইটেল পাওয়া যায়নি।"
-                    } else {
-                        "এই ফোল্ডারে কোনো কনটেন্ট পাওয়া যায়নি।"
-                    }
-                    Text(emptyMessage, color = textMuted, fontSize = 13.sp)
+                    Text(
+                        if (normalizedQuery.isNotBlank()) "\"$folderTitleQuery\" নামে এই ফোল্ডারে কোনো টাইটেল পাওয়া যায়নি।"
+                        else "এই ফোল্ডারে কোনো কনটেন্ট পাওয়া যায়নি।",
+                        color = textMuted,
+                        fontSize = 13.sp
+                    )
                 }
             }
         }
@@ -2514,25 +2570,95 @@ private fun MediaDetailsScreen(
                 )
             }
             items(videos, key = { it.url }) { video ->
-                VideoRow(
-                    video = video,
-                    queuedStatus = DownloadQueueManager.tasks.firstOrNull { it.url == video.url }?.status,
-                    queued = DownloadQueueManager.tasks.any { it.url == video.url },
-                    onPlay = { onVideo(video) },
-                    onDownload = { onDownloadVideo(video) },
-                    onOpenDownloads = onOpenDownloads
-                )
+                val queuedTask = DownloadQueueManager.tasks.firstOrNull { it.url == video.url }
+
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(cardDark)
+                        .padding(14.dp)
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onVideo(video) },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(34.dp).clip(CircleShape).background(accentRed), contentAlignment = Alignment.Center) {
+                            Text("▶", color = Color.White, fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            video.name,
+                            color = primaryText,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(accentRed)
+                                .clickable { onVideo(video) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("▶ Play Now", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if (downloadsEnabled) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(tagDark)
+                                    .border(1.dp, accentRed.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        if (queuedTask != null) onOpenDownloads()
+                                        else onDownloadVideo(video)
+                                    }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Download,
+                                        contentDescription = "Download",
+                                        tint = primaryText,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    val dlText = when (queuedTask?.status) {
+                                        DownloadStatus.DOWNLOADING -> "Downloading..."
+                                        DownloadStatus.QUEUED -> "In Queue"
+                                        DownloadStatus.PAUSED -> "Paused"
+                                        DownloadStatus.COMPLETED -> "Downloaded"
+                                        else -> "Download"
+                                    }
+                                    Text(dlText, color = primaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
         if (!loading && error.isBlank() && filteredFolders.isNotEmpty()) {
             item {
                 Text(
-                    if (normalizedQuery.isNotBlank()) {
-                        "Matching Titles (${filteredFolders.size})"
-                    } else {
-                        "Folders & Seasons (${filteredFolders.size})"
-                    },
+                    if (normalizedQuery.isNotBlank()) "Matching Titles (${filteredFolders.size})"
+                    else "Folders & Seasons (${filteredFolders.size})",
                     color = primaryText,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
@@ -2549,207 +2675,7 @@ private fun MediaDetailsScreen(
                     pair.forEach { folder ->
                         FolderCard(folder, Modifier.weight(1f)) { onFolder(folder) }
                     }
-                    if (pair.size == 1) {
-                        Spacer(Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MediaHeader(
-    title: String,
-    initialPoster: String?,
-    firstVideo: MediaEntry?,
-    folderSearchOpen: Boolean,
-    onToggleSearch: () -> Unit,
-    onBack: () -> Unit,
-    onGoHome: () -> Unit,
-    onOpenDownloads: () -> Unit,
-    onPlayFirst: (MediaEntry) -> Unit
-) {
-    Box(Modifier.fillMaxWidth().height(310.dp)) {
-        if (initialPoster != null) {
-            NetworkPoster(initialPoster, Modifier.fillMaxSize())
-        } else {
-            Box(Modifier.fillMaxSize().background(cardDark))
-        }
-
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Brush.verticalGradient(colors = listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent, bgDark)))
-        )
-
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            CircleIconButton(onClick = onBack) {
-                Text("‹", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            }
-            Spacer(Modifier.weight(1f))
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xD912110F))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
-                    .clickable { onGoHome() }
-                    .padding(horizontal = 12.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Bee", color = Color(0xFFF6F3EE), fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-                Text("Gear", color = Color(0xFFD99B48), fontWeight = FontWeight.ExtraBold, fontSize = 15.sp)
-            }
-            Spacer(Modifier.weight(1f))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CircleIconButton(
-                    onClick = onToggleSearch,
-                    background = if (folderSearchOpen) accentRed else Color.Black.copy(alpha = 0.55f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Search,
-                        contentDescription = "Search Title in Folder",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                CircleIconButton(onClick = onOpenDownloads) {
-                    Icon(
-                        imageVector = Icons.Filled.Download,
-                        contentDescription = "Downloads",
-                        tint = Color.White,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-            }
-        }
-
-        Box(
-            Modifier
-                .align(Alignment.Center)
-                .size(58.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.25f))
-                .border(1.5.dp, Color.White.copy(alpha = 0.7f), CircleShape)
-                .clickable(enabled = firstVideo != null) {
-                    if (firstVideo != null) {
-                        onPlayFirst(firstVideo)
-                    }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            Text("▶", color = Color.White, fontSize = 20.sp)
-        }
-    }
-}
-
-@Composable
-private fun CircleIconButton(
-    onClick: () -> Unit,
-    background: Color = Color.Black.copy(alpha = 0.55f),
-    content: @Composable () -> Unit
-) {
-    Box(
-        Modifier
-            .size(36.dp)
-            .clip(CircleShape)
-            .background(background)
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        content()
-    }
-}
-
-@Composable
-private fun VideoRow(
-    video: MediaEntry,
-    queuedStatus: DownloadStatus?,
-    queued: Boolean,
-    onPlay: () -> Unit,
-    onDownload: () -> Unit,
-    onOpenDownloads: () -> Unit
-) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 22.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(cardDark)
-            .padding(14.dp)
-    ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clickable { onPlay() },
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                Modifier.size(34.dp).clip(CircleShape).background(accentRed),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("▶", color = Color.White, fontSize = 12.sp)
-            }
-            Spacer(Modifier.width(12.dp))
-            Text(
-                video.name,
-                color = primaryText,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Box(
-                Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(accentRed)
-                    .clickable { onPlay() }
-                    .padding(vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("▶ Play Now", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-            }
-            if (downloadsEnabled) {
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(tagDark)
-                        .border(1.dp, accentRed.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                        .clickable {
-                            if (queued) onOpenDownloads() else onDownload()
-                        }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Filled.Download,
-                            contentDescription = "Download",
-                            tint = primaryText,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        val label = when (queuedStatus) {
-                            DownloadStatus.DOWNLOADING -> "Downloading..."
-                            DownloadStatus.QUEUED -> "In Queue"
-                            DownloadStatus.PAUSED -> "Paused"
-                            DownloadStatus.COMPLETED -> "Downloaded"
-                            else -> "Download"
-                        }
-                        Text(label, color = primaryText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
                 }
             }
         }
